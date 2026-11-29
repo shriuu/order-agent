@@ -13,10 +13,16 @@ const store = {
   set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} },
 };
 
+// The secret key this browser got at sign-up. It is what proves the account is ours.
+const userHeaders = () => { const k = store.get('userKey'); return k ? { 'X-User-Key': k } : {}; };
+function signIn(u) { userId = u.id; store.set('userId', u.id); store.set('userKey', u.key); }
+function signOut() { userId = null; me = null; store.set('userId', null); store.set('userKey', null); }
+
 async function api(method, path, body) {
   const headers = { 'Content-Type': 'application/json' };
   const adminKey = store.get('adminKey');
   if (adminKey) headers['X-Admin-Key'] = adminKey;
+  Object.assign(headers, userHeaders());
   const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || 'Request failed');
@@ -49,7 +55,7 @@ window.addEventListener('hashchange', show);
 async function refreshMe() {
   if (!userId) { me = null; return; }
   try { me = await api('GET', '/api/me?userId=' + userId); }
-  catch { userId = null; me = null; store.set('userId', null); }
+  catch { signOut(); }
 }
 const linked = () => (me?.links || []).filter(l => l.status === 'linked').map(l => l.platform);
 
@@ -68,7 +74,7 @@ async function renderSetup(el) {
       </form>`;
     $('#signup').onsubmit = guard(async () => {
       const u = await api('POST', '/api/signup', { phone: $('#phone').value });
-      userId = u.id; store.set('userId', u.id);
+      signIn(u);
       await api('POST', '/api/open', { userId });
       await refreshMe(); renderSetup(el);
     });
@@ -101,7 +107,10 @@ async function renderSetup(el) {
       <p>COD only. Orders above <strong>${rupees(meta.settings.codCap)}</strong> are blocked, and every order below it waits for your approval.</p>
     </div>`;
 
-  $('#signout').onclick = () => { userId = null; me = null; wizard.active = false; store.set('userId', null); renderSetup(el); };
+  $('#signout').onclick = () => {
+    if (!confirm('Sign out? This browser forgets your account, and signing up again makes a new one.')) return;
+    signOut(); wizard.active = false; renderSetup(el);
+  };
   $('#link-all')?.addEventListener('click', () => { wizard.active = true; wizard.skipped = []; wizard.only = null; renderSetup(el); });
   el.querySelectorAll('[data-start]').forEach(b => b.onclick = () => { wizard.active = true; wizard.skipped = []; wizard.only = b.dataset.start; renderSetup(el); });
   el.querySelectorAll('[data-check]').forEach(a => a.onclick = guard(async () => {
@@ -109,7 +118,10 @@ async function renderSetup(el) {
     const r = await api('GET', '/api/swiggy/check?userId=' + encodeURIComponent(userId));
     a.textContent = `Working: Swiggy offers ${r.tools.length} tools`;
   }));
-  $('#w-swiggy')?.addEventListener('click', () => { location.href = '/oauth/swiggy/start?userId=' + encodeURIComponent(userId); });
+  $('#w-swiggy')?.addEventListener('click', guard(async () => {
+    const { url } = await api('POST', '/api/swiggy/login', { userId });
+    location.href = url;
+  }));
   $('#w-skip')?.addEventListener('click', () => { wizard.skipped.push(wizardStep()); renderSetup(el); });
   $('#w-close')?.addEventListener('click', () => { wizard.active = false; renderSetup(el); });
   $('#w-done')?.addEventListener('click', guard(async () => {
@@ -430,7 +442,7 @@ async function recordWithSarvam(say) {
     setMic('busy');
     try {
       const res = await fetch('/api/voice/transcribe?userId=' + encodeURIComponent(userId), {
-        method: 'POST', headers: { 'Content-Type': blob.type.split(';')[0] }, body: blob,
+        method: 'POST', headers: { 'Content-Type': blob.type.split(';')[0], ...userHeaders() }, body: blob,
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'transcription failed');
@@ -667,6 +679,8 @@ async function renderDashboard(el, justTried = false) {
 (async () => {
   meta = await api('GET', '/api/meta');
   userId = store.get('userId');
+  // An account from before secret keys: collect its key once (the server allows this only on this computer).
+  if (userId && !store.get('userKey')) { try { signIn(await api('POST', '/api/claim', { userId })); } catch {} }
   if (userId) { try { await api('POST', '/api/open', { userId }); } catch {} }
   await refreshMe();
   // Back from Swiggy's login page: #setup?linked=swiggy or #setup?swiggy_error=...

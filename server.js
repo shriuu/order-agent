@@ -5,6 +5,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
 import OpenAI from 'openai';
 import { understand, missing, emptyDraft, hasCredentials, YES_RE, NO_RE } from './agent.js';
@@ -18,7 +19,10 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DB_FILE = process.env.DB_FILE || path.join(ROOT, 'data', 'db.json');
 const PORT = Number(process.env.PORT) || 3000;
 // Where Swiggy sends the user back after login. Swiggy allows http://localhost while developing.
-const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+// On Render this is the app's own https address, which Render provides as RENDER_EXTERNAL_URL.
+const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+// Running somewhere other people can reach: admin must be locked, and laptop-only shortcuts are off.
+const IS_HOSTED = !!process.env.RENDER || !/^http:\/\/localhost[:/]/.test(PUBLIC_URL);
 
 export const PLATFORMS = ['swiggy', 'zomato'];
 export const FLOWS = ['reorder', 'search', 'address_change', 'table_booking'];
@@ -74,11 +78,21 @@ function linkFor(userId, platform) {
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const need = (cond, msg, status = 400) => { if (!cond) throw new HttpError(status, msg); };
 
+// Each sign-up gets a secret key that only that browser holds (sent as X-User-Key). We store only
+// its hash. Knowing someone's phone number or user ID is not enough to act as them.
+const requestKey = new AsyncLocalStorage(); // the caller's key, for the request being handled
+const hashKey = (k) => crypto.createHash('sha256').update(String(k)).digest();
+const newKey = () => crypto.randomBytes(32).toString('base64url');
+
 function getUser(userId) {
   const u = db.users.find(x => x.id === userId);
-  need(u, 'Unknown user, sign up again', 404);
+  const given = requestKey.getStore();
+  // Same answer for "no such user" and "wrong key", so neither can be probed.
+  need(u?.keyHash && given && crypto.timingSafeEqual(hashKey(given), Buffer.from(u.keyHash, 'base64')), 'Please sign in again', 401);
   return u;
 }
+const publicUser = (u) => ({ id: u.id, phone: u.phone, createdAt: u.createdAt });
+const isLocal = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req?.socket?.remoteAddress);
 
 const routes = {
   'GET /api/meta': () => ({ platforms: PLATFORMS, flows: FLOWS, failures: FAILURES, settings: db.settings, agentEngine: openaiEnabled() ? 'openai' : hasCredentials() ? 'claude' : 'rules', speech: sarvamEnabled() ? 'sarvam' : 'browser', adminLocked: adminLocked() }),
@@ -92,21 +106,37 @@ const routes = {
     return db.settings;
   },
 
-  // Demo sign-up: phone number only, no OTP. Signing up again with the same number returns the same user.
+  // Sign-up: phone number only, no OTP. Every sign-up is a NEW account with its own secret key,
+  // so typing someone else's number never gives access to their account or their Swiggy login.
   'POST /api/signup': (b) => {
     const phone = String(b.phone || '').replace(/\D/g, '').slice(-10);
     need(/^[6-9]\d{9}$/.test(phone), 'Enter a 10-digit Indian mobile number');
-    let u = db.users.find(x => x.phone === phone);
-    if (!u) { u = { id: id(), phone, createdAt: now() }; db.users.push(u); logEvent(u.id, 'signup'); }
-    return u;
+    const key = newKey();
+    const u = { id: id(), phone, createdAt: now(), keyHash: hashKey(key).toString('base64') };
+    db.users.push(u);
+    logEvent(u.id, 'signup');
+    return { ...publicUser(u), key }; // the only time the key is ever sent
+  },
+
+  // Accounts made before keys existed: give the key to a browser on this same computer only.
+  'POST /api/claim': (b, _, req) => {
+    need(!IS_HOSTED && isLocal(req), 'Not allowed', 403);
+    const u = db.users.find(x => x.id === b.userId && !x.sample);
+    need(u && !u.keyHash, 'Please sign in again', 401);
+    const key = newKey();
+    u.keyHash = hashKey(key).toString('base64');
+    return { ...publicUser(u), key };
   },
 
   'GET /api/me': (_, q) => {
     const u = getUser(q.get('userId'));
     // Never send Swiggy tokens to the browser.
     const pub = (l) => l ? { platform: l.platform, status: l.status, linkedAt: l.linkedAt, disconnectedAt: l.disconnectedAt, real: !!l.tokens } : null;
-    return { user: u, links: PLATFORMS.map(p => pub(linkFor(u.id, p)) || { platform: p, status: 'not_linked' }) };
+    return { user: publicUser(u), links: PLATFORMS.map(p => pub(linkFor(u.id, p)) || { platform: p, status: 'not_linked' }) };
   },
+
+  // Starts Swiggy's login. A POST (with the user's key), so the key never appears in a URL.
+  'POST /api/swiggy/login': async (b) => ({ url: await sw.loginUrl(getUser(b.userId).id) }),
 
   // Talks to Swiggy with the user's token and lists the tools it offers: proof the link is real.
   'GET /api/swiggy/check': async (_, q) => {
@@ -118,7 +148,7 @@ const routes = {
     finally { await client.close().catch(() => {}); }
   },
 
-  // Manual confirmation, only for platforms without a real login yet. Swiggy uses /oauth/swiggy/start.
+  // Manual confirmation, only for platforms without a real login yet. Swiggy uses /api/swiggy/login.
   'POST /api/link': (b) => {
     const u = getUser(b.userId);
     need(PLATFORMS.includes(b.platform), 'Unknown platform');
@@ -271,6 +301,7 @@ const routes = {
   },
 
   'POST /api/orders/decide': async (b) => {
+    getUser(b.userId);
     const o = db.orders.find(x => x.id === b.orderId && x.userId === b.userId);
     need(o, 'Order not found', 404);
     need(o.status === 'pending_approval', 'Order is not waiting for approval');
@@ -284,6 +315,7 @@ const routes = {
 
   // What happened after the assistant tried to place it.
   'POST /api/orders/result': (b) => {
+    getUser(b.userId);
     const o = db.orders.find(x => x.id === b.orderId && x.userId === b.userId);
     need(o, 'Order not found', 404);
     need(o.status === 'approved', 'Approve the order before recording its result');
@@ -460,10 +492,10 @@ const ADMIN_ROUTES = new Set([
   'GET /api/admin/check', 'PUT /api/settings', 'GET /api/runs', 'POST /api/runs',
   'GET /api/activity/all', 'POST /api/sample', 'POST /api/sample/clear',
 ]);
-// Without ADMIN_KEY in .env the admin area is open (fine on your own laptop, not once deployed).
-const adminLocked = () => !!process.env.ADMIN_KEY;
+// Without ADMIN_KEY the admin area is open on your laptop, and closed to everyone once hosted.
+const adminLocked = () => !!process.env.ADMIN_KEY || IS_HOSTED;
 function isAdmin(req) {
-  if (!adminLocked()) return true;
+  if (!process.env.ADMIN_KEY) return !IS_HOSTED;
   const given = Buffer.from(String(req.headers['x-admin-key'] || ''));
   const want = Buffer.from(process.env.ADMIN_KEY);
   return given.length === want.length && crypto.timingSafeEqual(given, want);
@@ -493,11 +525,7 @@ function serveStatic(req, res) {
 async function swiggyOAuth(url, res) {
   const back = (params) => { res.writeHead(302, { Location: `/#setup?${new URLSearchParams(params)}` }); res.end(); };
   try {
-    if (url.pathname === '/oauth/swiggy/start') {
-      const u = getUser(url.searchParams.get('userId'));
-      res.writeHead(302, { Location: await sw.loginUrl(u.id) });
-      return res.end();
-    }
+    // The login is started by POST /api/swiggy/login; Swiggy's one-time `state` identifies the user here.
     if (url.pathname === '/oauth/swiggy/callback') {
       const err = url.searchParams.get('error');
       if (err) return back({ swiggy_error: url.searchParams.get('error_description') || err });
@@ -540,7 +568,7 @@ export function createServer() {
         const raw = Buffer.concat(chunks);
         body = isAudio ? { audio: raw, mimeType: req.headers['content-type'] } : raw.length ? JSON.parse(raw) : {};
       }
-      const out = await handler(body, url.searchParams);
+      const out = await requestKey.run(String(req.headers['x-user-key'] || ''), () => handler(body, url.searchParams, req));
       if (req.method !== 'GET') save();
       send(res, 200, out);
     } catch (e) {
