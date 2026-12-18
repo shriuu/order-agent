@@ -1,23 +1,28 @@
 # One-click deploy on Render: New > Blueprint > pick this repo.
 # Keys are typed into Render's dashboard when it asks (sync: false); they never go in git.
+#
+# Free plan: no disk, and the app sleeps after ~15 minutes without visitors (the next visit takes
+# about a minute to wake it). Data is kept in a free Upstash Redis database instead of a file.
 services:
   - type: web
     name: order-agent
     runtime: node
-    plan: starter # persistent disks need a paid instance
+    plan: free
     buildCommand: npm ci
     startCommand: npm start
     healthCheckPath: /api/meta
-    disk:
-      name: data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: NODE_VERSION
         value: "24"
-      # Users, orders and Swiggy logins live here, on the disk, so they survive restarts and deploys.
-      - key: DB_FILE
-        value: /var/data/db.json
+      # From your Upstash database page: "REST API" section.
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      # Encrypts the stored data (it holds Swiggy logins). Render makes one up; don't change it later,
+      # or the stored data can no longer be read.
+      - key: DATA_SECRET
+        generateValue: true
       - key: ADMIN_KEY
         sync: false
       - key: SARVAM_API_KEY

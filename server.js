@@ -14,6 +14,7 @@ import { placeCashOrder } from './place.js';
 import { sarvamEnabled, transcribe, speak } from './sarvam.js';
 import { activityFor } from './activity.js';
 import { swiggy } from './swiggy.js';
+import { chooseStore } from './store.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DB_FILE = process.env.DB_FILE || path.join(ROOT, 'data', 'db.json');
@@ -44,15 +45,17 @@ export const FAILURES = {
 
 const empty = () => ({ settings: { codCap: 1500 }, users: [], links: [], orders: [], runs: [], events: [] });
 
-let db;
-function load() {
-  try { db = { ...empty(), ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) }; } catch { db = empty(); }
+let db, store;
+async function load() {
+  store = chooseStore(process.env, DB_FILE);
+  db = { ...empty(), ...(await store.read()) };
 }
+// Writes run one after another, in order. The returned promise settles when this write is stored.
+let writing = Promise.resolve();
 function save() {
-  fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
-  const tmp = DB_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
-  fs.renameSync(tmp, DB_FILE); // write-then-rename so a crash never leaves half a file
+  const snapshot = structuredClone(db);
+  writing = writing.then(() => store.write(snapshot)).catch(e => console.error('Saving data failed:', e.message));
+  return writing;
 }
 
 const id = () => crypto.randomUUID().slice(0, 8);
@@ -546,8 +549,9 @@ async function swiggyOAuth(url, res) {
 
 let sw;
 const sessions = new Map(); // userId -> ChatGPT conversation with Swiggy, kept in memory for 30 min
-export function createServer() {
-  load();
+export async function createServer() {
+  await load();
+  console.log(`Data stored in: ${store.name}`);
   sw = swiggy(db, save, PUBLIC_URL);
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -569,7 +573,7 @@ export function createServer() {
         body = isAudio ? { audio: raw, mimeType: req.headers['content-type'] } : raw.length ? JSON.parse(raw) : {};
       }
       const out = await requestKey.run(String(req.headers['x-user-key'] || ''), () => handler(body, url.searchParams, req));
-      if (req.method !== 'GET') save();
+      if (req.method !== 'GET') await save(); // answer only once the change is stored
       send(res, 200, out);
     } catch (e) {
       send(res, e.status || (e instanceof SyntaxError ? 400 : 500), { error: e.status || e instanceof SyntaxError ? e.message : 'Server error' });
@@ -579,5 +583,5 @@ export function createServer() {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  createServer().listen(PORT, () => console.log(`Order Agent on http://localhost:${PORT}`));
+  (await createServer()).listen(PORT, () => console.log(`Order Agent on http://localhost:${PORT}`));
 }

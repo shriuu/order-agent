@@ -95,6 +95,7 @@ async function renderSetup(el) {
             <strong>${NAMES[l.platform]}</strong>
             ${l.status === 'linked' ? `<span class="badge b-ok">Linked</span><div class="note">Since ${when(l.linkedAt)}${l.real ? ` · logged in with Swiggy · <a href="#" data-check="${l.platform}">Test connection</a>` : ''}</div>`
               : l.status === 'disconnected' ? `<span class="badge b-bad">Disconnected</span><div class="note">${when(l.disconnectedAt)}</div>`
+              : l.status === 'expired' ? `<span class="badge b-warn">Login expired</span><div class="note">Swiggy logs you out after 30 days unused. Log in again.</div>`
               : `<span class="badge">Not linked</span>`}
           </div>
           ${l.status === 'linked'

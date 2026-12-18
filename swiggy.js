@@ -79,8 +79,20 @@ export function swiggy(store, save, publicUrl) {
     const t = link.tokens;
     if (!t) throw new Error('Swiggy is not linked');
     if (t.expiresAt - Date.now() > 60 * 60 * 1000) return t.accessToken;
-    if (!t.refreshToken) throw new Error('Swiggy login expired. Link Swiggy again.');
-    link.tokens = await tokenRequest({ grant_type: 'refresh_token', refresh_token: t.refreshToken });
+    const expired = () => {
+      // Forget the dead login so the app shows "Log in with Swiggy" again instead of "Linked".
+      delete link.tokens;
+      Object.assign(link, { status: 'expired', disconnectedAt: new Date().toISOString() });
+      save();
+      return new Error('Your Swiggy login has expired. Log in with Swiggy again on the Setup tab.');
+    };
+    if (!t.refreshToken) throw expired();
+    try {
+      link.tokens = await tokenRequest({ grant_type: 'refresh_token', refresh_token: t.refreshToken });
+    } catch (e) {
+      if (/expired|invalid_grant|revoked/i.test(e.message)) throw expired();
+      throw e;
+    }
     if (!link.tokens.refreshToken) link.tokens.refreshToken = t.refreshToken;
     save();
     return link.tokens.accessToken;
